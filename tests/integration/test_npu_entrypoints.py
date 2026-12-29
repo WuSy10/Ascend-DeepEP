@@ -267,6 +267,7 @@ def test_outer_launcher_runs_every_case_once_without_install(monkeypatch, launch
         (list(REQUIRED_OPERATIONS), True),
         # The Elastic operations emitted by CMakeLists.txt into capabilities.json.
         (["ElasticBuffer.dispatch", "ElasticBuffer.combine"], True),
+        (["ElasticBuffer.dispatch", "ElasticBuffer.combine", "EPBuffer.dispatch", "EPBuffer.combine"], True),
         (["unknown"], False),
         (["Buffer.dispatch"] * 2, False),
         (None, False),

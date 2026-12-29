@@ -138,19 +138,25 @@ def test_multi_buffer_bootstrap_rejects_incompatible_or_divergent_ids_before_uid
 def test_topology_entries_share_direct_implementation_without_native_loading():
     run_host("""
         import deep_ep
-        from deep_ep.backends.direct import api, buffer, elastic
+        from deep_ep.backends.direct import api, buffer, elastic, ep
         assert isinstance(object.__new__(api.Buffer), deep_ep.Buffer)
         assert isinstance(object.__new__(api.ElasticBuffer), deep_ep.ElasticBuffer)
+        assert isinstance(object.__new__(api.EPBuffer), deep_ep.EPBuffer)
         from deep_ep.backends import global_clos, mesh_pcie
         assert global_clos.Buffer is api.Buffer
         assert global_clos.ElasticBuffer is api.ElasticBuffer
+        assert global_clos.EPBuffer is api.EPBuffer
         assert issubclass(mesh_pcie.Buffer, api.Buffer)
         assert issubclass(mesh_pcie.ElasticBuffer, api.ElasticBuffer)
+        assert issubclass(mesh_pcie.EPBuffer, api.EPBuffer)
         for entry in (global_clos, mesh_pcie):
             assert entry.Buffer.destroy is buffer.Buffer.destroy
             assert entry.ElasticBuffer.destroy is elastic.ElasticBuffer.destroy
+            assert entry.EPBuffer.destroy is ep.EPBuffer.destroy
+            assert entry.buffer_class("EPBuffer") is entry.EPBuffer
             assert isinstance(object.__new__(entry.Buffer), deep_ep.Buffer)
             assert isinstance(object.__new__(entry.ElasticBuffer), deep_ep.ElasticBuffer)
+            assert isinstance(object.__new__(entry.EPBuffer), deep_ep.EPBuffer)
         assert 'deep_ep._C' not in sys.modules
         assert 'deep_ep._clos_C' not in sys.modules
     """)

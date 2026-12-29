@@ -7,7 +7,9 @@ torch = pytest.importorskip("torch")
 import deep_ep  # noqa: E402
 from deep_ep.backends.direct import Config as OriginalConfig  # noqa: E402
 from deep_ep.backends.direct.elastic import EPHandle as ClosHandle  # noqa: E402
-from deep_ep.backends.direct.api import Buffer, ElasticBuffer  # noqa: E402
+from deep_ep.backends.direct.ep import EPHandle as DirectEPHandle  # noqa: E402
+from deep_ep.backends.direct.api import Buffer, ElasticBuffer, EPBuffer  # noqa: E402
+from deep_ep.buffers.ep import EPHandle  # noqa: E402
 
 
 def test_platform_aliases_preserve_source_size_hints_including_sixteen_ranks():
@@ -26,6 +28,12 @@ def test_selected_clos_api_publishes_upstream_names():
     assert "num_gpu_timeout_secs" in inspect.signature(ElasticBuffer).parameters
     assert "num_sms" in inspect.signature(ElasticBuffer.dispatch).parameters
     assert "num_sms" in inspect.signature(ElasticBuffer.combine).parameters
+    assert "num_gpu_timeout_secs" in inspect.signature(EPBuffer).parameters
+    assert "num_sms" in inspect.signature(EPBuffer.dispatch).parameters
+    assert "num_sms" in inspect.signature(EPBuffer.combine).parameters
+    assert inspect.signature(EPBuffer).parameters["lb_allocation_plan_or_num_bytes"].default == 0
+    assert inspect.signature(EPBuffer.dispatch).parameters["defer_epilogue"].default is False
+    assert inspect.signature(EPBuffer.combine).parameters["use_fp32_output"].default is False
 
 
 def test_public_handle_recognizes_both_backend_types_but_pod_checks_remain_specific():
@@ -35,6 +43,12 @@ def test_public_handle_recognizes_both_backend_types_but_pod_checks_remain_speci
     assert h.num_compute_units == 32
     assert not issubclass(type(h), deep_ep.EPHandle)
     assert isinstance(object.__new__(deep_ep.EPHandle), deep_ep.EPHandle)
+
+    ep_handle = object.__new__(DirectEPHandle)
+    assert isinstance(ep_handle, deep_ep.EPHandle)
+    assert isinstance(ep_handle, EPHandle)
+    assert isinstance(object.__new__(EPHandle), deep_ep.EPHandle)
+    assert not isinstance(h, EPHandle)
 
 
 def test_cpu_helpers_do_not_initialize_npu():

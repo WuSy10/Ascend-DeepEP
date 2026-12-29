@@ -42,5 +42,9 @@ class ElasticBuffer(_MappedMte, api.ElasticBuffer):
     pass
 
 
+class EPBuffer(_MappedMte, api.EPBuffer):
+    pass
+
+
 def buffer_class(name):
-    return {"Buffer": Buffer, "ElasticBuffer": ElasticBuffer}[name]
+    return {"Buffer": Buffer, "ElasticBuffer": ElasticBuffer, "EPBuffer": EPBuffer}[name]

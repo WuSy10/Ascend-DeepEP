@@ -241,6 +241,8 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             "Buffer.combine",
             "ElasticBuffer.dispatch",
             "ElasticBuffer.combine",
+            "EPBuffer.dispatch",
+            "EPBuffer.combine",
         }
         if (
             not isinstance(operations, list)

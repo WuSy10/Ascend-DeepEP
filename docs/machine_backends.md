@@ -2,14 +2,14 @@
 
 一个安装包包含两个独立实现，共用 `dependencies.lock.json` 固定的 CANN SHMEM。
 Mesh+Clos 保留本仓已有的 HT、LL、
-实验组件和接口限制。Direct 实现包含 V1 Buffer、V2 ElasticBuffer、
+实验组件和接口限制。Direct 实现包含 V1 Buffer、V2 ElasticBuffer、V2.6 EPBuffer、
 MTE/UDMA、fresh/cached、FP8/BF16、permute/unpermute 以及资源接口。
 各实现继续使用自己的 kernel、工作区、QP 调度和 handle，功能范围不互相推导。
 Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
 Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
 
-V1 的统一入口为 `deep_ep/buffer.py`，V2 的统一入口为
-`deep_ep/buffers/elastic.py`。拓扑入口和公共实现目录如下：
+V1、V2 和 V2.6 的统一入口分别为 `deep_ep/buffer.py`、`deep_ep/buffers/elastic.py`
+和 `deep_ep/buffers/ep.py`。各机型的后端及公共实现位于 `deep_ep/backends/`。
 
 ```text
 deep_ep/backends/
@@ -73,7 +73,8 @@ python -u scripts/check_machine.py --physical-devices 0 1 2 3 4 5 6 7 \
 
 ## 选择后端
 
-在调用方设置当前 NPU 后构造 Buffer。两个类均接受：
+设置当前 NPU 后，构造 `Buffer`、`ElasticBuffer` 或 `EPBuffer` 时均可通过 `machine_type` 选择后端。
+以下示例使用 `ElasticBuffer` 自动识别机型。
 
 ```python
 buffer = deep_ep.ElasticBuffer(
@@ -87,12 +88,12 @@ buffer = deep_ep.ElasticBuffer(
 print(buffer.machine_type, buffer.machine_selection)
 ```
 
-公开 `deep_ep.Buffer` / `deep_ep.ElasticBuffer` 的通信引擎由机型决定：
+机型决定通信引擎，旧参数 `transport` 不改变选择结果。
 
 | `machine_type` | 物理拓扑 | 当前通信实现 |
 | --- | --- | --- |
 | `auto` | 自动识别 | 应用对应拓扑规则 |
-| `mesh_clos` | 域内 Full Mesh，域间 Clos | V2 使用 MTE + UDMA |
+| `mesh_clos` | 域内 Full Mesh，域间 Clos | V2 和 V2.6 使用 MTE + UDMA |
 | `global_clos` | 全局 Clos 互联 | UDMA payload，MTE 元数据/本地搬运 |
 | `mesh_pcie` | 域内 Full Mesh，域间 PCIe | MTE，不创建 UDMA QP/Jetty |
 
@@ -111,7 +112,7 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 
 现场无法自动识别且已确认机型时，可显式设置 `machine_type`。显式选择跳过
 自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
-传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
+传入 EP ProcessGroup 或通过 V1 `Buffer` 的 `comm` 参数传入 MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
 再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
 DeepEP 不会额外创建进程组，调用方须保证全体 rank 选择一致。
 
@@ -171,10 +172,13 @@ buffer = deep_ep.Buffer(
 Direct V1 和 V2 使用相同的容量计算。V1 指明 dtype 时传 dispatch 的实际行字节数，例如
 FP8 用 `hidden`，BF16 用 `2 * hidden`。沿用 V1 三参数调用时，传所有操作中的最大行字节数，
 例如 BF16 combine 用 `2 * hidden`。这种调用会为两种传输和可选的 top-k、scale 预留容量。
-V2 的 `get_buffer_size_hint(..., machine_type=...)` 同样选择 Buffer 使用的后端。
+V2 和 V2.6 调用 `get_buffer_size_hint(..., machine_type=...)` 时应与构造时选择相同的机型。
 Global Clos UDMA 的 payload 直接写最终 GM，Mesh+PCIe MTE 保留接收中转区，两者都为 BF16 combine
-留出空间。容量查询在本地完成。V2 还可在构造时直接按 shape 计算。
+留出空间。容量查询在本地完成。V2 和 V2.6 也可在构造时按 shape 计算。
 Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `shmem_ip_port` 方式。
+
+Mesh+Clos 的 `EPBuffer.dispatch()` 默认使用展开布局。可以省略 `do_expand` 或传入 `None`、`True`，不支持 `False`。
+`get_buffer_size_hint` 只估算 HT 工作区，LL 需在构造时指定 `num_bytes=8 << 30`。
 
 ## 全 Clos 超时配置
 
@@ -185,7 +189,7 @@ Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `sh
 | `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 设备轮询 10 秒，SHMEM 设备同步沿用 SDK 设置 | Dispatch/Combine completion flag、FP8 scale ready，以及 SHMEM 集合和本卡软件同步 |
 | `DEEPEP_CPU_TIMEOUT_SECONDS` | 120 | Fresh Notify 后，CPU 等待映射到 Host 的接收计数 |
 
-`Buffer` 和 `ElasticBuffer` 的初始化参数 `shmem_init_timeout_secs` 默认 600 秒，
+`Buffer`、`ElasticBuffer` 和 `EPBuffer` 的初始化参数 `shmem_init_timeout_secs` 默认 600 秒，
 用于 SHMEM 初始化、创建和 bootstrap 控制操作。设备同步超时由上表中的 NPU 环境变量控制。
 
 `DEEPEP_NPU_TIMEOUT_SECONDS` 显式设置时接受 1–4294 秒，DeepEP 和 SHMEM 使用同一阈值，
@@ -253,9 +257,9 @@ permute、unpermute 分组。`ops/stream_allocator.h` 由 V1/V2 共用，保持�
 
 ## Mesh+PCIe：四卡 Mesh 与跨域 PCIe
 
-V1 Buffer 和 V2 ElasticBuffer 均支持 `machine_type="mesh_pcie"`。自动识别或显式
+V1 Buffer、V2 ElasticBuffer 和 V2.6 EPBuffer 均支持 `machine_type="mesh_pcie"`。自动识别或显式
 指定后固定使用 MTE，无需传入引擎参数。UDMA token 调度会在初始化前集体报错；
-当前适配只支持同机 EP ProcessGroup/MPI communicator。
+所有 rank 必须位于同一主机。`ElasticBuffer` 和 `EPBuffer` 需传入 EP ProcessGroup，V1 `Buffer` 还支持 MPI communicator。
 
 ```python
 buffer = deep_ep.ElasticBuffer(
@@ -338,7 +342,7 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 ## 生命周期
 
 同一进程不能并存 Mesh+Clos 和 Direct SHMEM 会话。初始化和销毁共用一把锁，原生层检查 SDK
-状态，防止覆盖另一后端的 QP 和 heap 配置。业务使用 `deep_ep.Buffer` 或 `deep_ep.ElasticBuffer`。
+状态，防止覆盖另一后端的 QP 和 heap 配置。业务使用 `deep_ep.Buffer`、`deep_ep.ElasticBuffer` 或 `deep_ep.EPBuffer`。
 `benchmarks/clos/` 的带宽入口固定选择 Global Clos，后端测试也可直接导入 `deep_ep.backends.direct`。
 
 健康 EP 组按相同顺序完成通信和集合销毁。计划内重建使用 `new_buf = buf.reinitialize()`，
@@ -348,6 +352,6 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 
 ### 快速恢复
 
-Global Clos V1 和 V2 均支持 `abort_host_wait()` 取消 Notify 等待和 `abort_local()` 单边释放实例。
+Global Clos V1、V2 和 V2.6 均支持 `abort_host_wait()` 取消 Notify 等待和 `abort_local()` 单边释放实例。
 构造时开启 `enable_fast_recovery=True`（默认关闭）后，同成员恢复可用 `resume()` 自动复用或重建通信域。
 接入步骤与安全前提见[快速恢复指南](fast_recovery.md)。

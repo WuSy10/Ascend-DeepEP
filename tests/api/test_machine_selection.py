@@ -178,7 +178,7 @@ def test_existing_default_rootinfo_never_falls_back_to_board(monkeypatch, defaul
         assert _machine.detect_physical(0)["source"] == "rootinfo"
 
 
-@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer", "EPBuffer"])
 @pytest.mark.parametrize("board", [0x46, 0x48])
 def test_public_auto_without_rootinfo_selects_clos_udma(monkeypatch, default_rootinfo, api, board):
     import deep_ep

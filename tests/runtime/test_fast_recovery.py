@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -92,11 +92,11 @@ int main() {
     subprocess.run([str(binary)], check=True, timeout=10)
 
 
-@pytest.fixture(params=["Buffer", "ElasticBuffer"])
+@pytest.fixture(params=["Buffer", "ElasticBuffer", "EPBuffer"])
 def make_buffer(monkeypatch, request):
     """Use the public constructors and lifecycle with CPU stand-ins for device calls."""
     dist = pytest.importorskip("torch.distributed")
-    from deep_ep.backends.direct import api, buffer, elastic
+    from deep_ep.backends.direct import api, buffer, elastic, ep
     from deep_ep.utils import kernel_trace
 
     def new_runtime(*args):
@@ -114,7 +114,7 @@ def make_buffer(monkeypatch, request):
         get_shmem_unique_id=Mock(side_effect=[[1], [2]]),
     )
     stream = Mock()
-    backend = buffer if request.param == "Buffer" else elastic
+    backend = {"Buffer": buffer, "ElasticBuffer": elastic, "EPBuffer": ep}[request.param]
     monkeypatch.setattr(backend, "get_native_class", lambda _: factory)
     monkeypatch.setattr(buffer, "load_native_module", lambda: module)
     monkeypatch.setattr(backend, "load_native_module", lambda: module)
@@ -123,11 +123,12 @@ def make_buffer(monkeypatch, request):
     monkeypatch.setattr(buffer, "_bootstrap_all_gather", lambda *args: [args[-1]] * 4)
     monkeypatch.setattr(buffer, "_is_capturing", lambda: False)
     monkeypatch.setattr(buffer, "_use_comm_stream", lambda _: nullcontext())
-    monkeypatch.setattr(elastic, "_use_comm_stream", lambda _: nullcontext())
-    monkeypatch.setattr(elastic, "_validate_group_consensus", lambda *args: None)
-    monkeypatch.setattr(elastic, "_current_npu_stream", object)
-    monkeypatch.setattr(elastic, "_synchronize_npu_device", lambda: None)
-    monkeypatch.setattr(elastic, "EventHandle", Mock())
+    if backend is not buffer:
+        monkeypatch.setattr(backend, "_use_comm_stream", lambda _: nullcontext())
+        monkeypatch.setattr(backend, "_validate_group_consensus", lambda *args: None)
+        monkeypatch.setattr(backend, "_current_npu_stream", object)
+        monkeypatch.setattr(backend, "_synchronize_npu_device", lambda: None)
+        monkeypatch.setattr(backend, "EventHandle", Mock())
     monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
     monkeypatch.setattr(dist, "get_world_size", lambda _: 4)
 
@@ -144,6 +145,7 @@ def make_buffer(monkeypatch, request):
             **kwargs,
         )
 
+    create.backend = backend
     return create
 
 
@@ -243,7 +245,7 @@ def test_recovery_is_opt_in(make_buffer):
 
 def test_freeze_during_submission(make_buffer, monkeypatch):
     """A freeze after Python admission must still cancel native ticket issuance."""
-    from deep_ep.backends.direct import buffer, elastic
+    from deep_ep.backends.direct import buffer, ep
     from deep_ep.errors import NotifyWaitAborted
 
     def submit(*args):
@@ -252,7 +254,7 @@ def test_freeze_during_submission(make_buffer, monkeypatch):
 
     buf = make_buffer(enable_fast_recovery=True)
     v1 = isinstance(buf, buffer.Buffer)
-    backend = buffer if v1 else elastic
+    backend = make_buffer.backend
     buf._udma_auto_policy = None
     monkeypatch.setattr(backend, "_get_allocation_stream_id", lambda _: 0)
     if v1:
@@ -261,13 +263,16 @@ def test_freeze_during_submission(make_buffer, monkeypatch):
         monkeypatch.setattr(buffer, "_use_comm_stream_after_dependency", lambda *a: nullcontext())
         op = buf._native.intranode_combine
     else:
-        handle = object.__new__(elastic.EPHandle)
+        handle = object.__new__(backend.EPHandle)
+        if backend is ep:
+            handle.topk_idx = SimpleNamespace(is_inference=lambda: False, _version=0)
+            handle._topk_idx_state = backend._topk_idx_state(handle.topk_idx)
         handle._buffer_token, handle._dispatch_layout = buf._handle_token, (None,) * 6
         handle.num_sms, handle.num_max_tokens_per_rank, handle.do_expand = 8, 16, False
         options = {}
-        monkeypatch.setattr(elastic, "_validate_combine_tensors", lambda *a: None)
-        monkeypatch.setattr(elastic, "_try_record_event", lambda _: None)
-        monkeypatch.setattr(elastic, "_use_stream_after_event", lambda *a: nullcontext())
+        monkeypatch.setattr(backend, "_validate_combine_tensors", lambda *a: None)
+        monkeypatch.setattr(backend, "_try_record_event", lambda _: None)
+        monkeypatch.setattr(backend, "_use_stream_after_event", lambda *a: nullcontext())
         op = buf._native._intranode_combine_begin
     op.side_effect = submit
     with pytest.raises(NotifyWaitAborted, match="communication frozen"):
@@ -320,9 +325,7 @@ def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     buf = make_buffer(enable_fast_recovery=True)
     native = buf._native
     if error in ("record", "async_setup"):
-        from deep_ep.backends.direct import buffer, elastic
-
-        backend = buffer if isinstance(buf, buffer.Buffer) else elastic
+        backend = make_buffer.backend
         owner = object()
         fail = Mock(side_effect=RuntimeError("event failure"))
         monkeypatch.setattr(backend, "_try_record_event", fail if error == "record" else Mock())
@@ -393,10 +396,8 @@ def _collect_votes(monkeypatch, buf, *, change=None, on_stage=None, peer_capacit
 @pytest.mark.parametrize("gap", [False, True])
 @pytest.mark.parametrize("fail_cleanup", [False, True])
 def test_wait_failure_uses_progress_vote(make_buffer, monkeypatch, gap, fail_cleanup):
-    from deep_ep.backends.direct import buffer, elastic
-
     buf = make_buffer(enable_fast_recovery=True)
-    backend = buffer if isinstance(buf, buffer.Buffer) else elastic
+    backend = make_buffer.backend
     old, event, owner = buf._native, Mock(), object()
     monkeypatch.setattr(backend, "_try_record_event", lambda _: event)
     event.current_stream_wait.side_effect = RuntimeError("wait failed")
@@ -431,15 +432,38 @@ def test_wait_failure_uses_progress_vote(make_buffer, monkeypatch, gap, fail_cle
     assert buf._failed_event_tensors is None
 
 
-@pytest.mark.parametrize("make_buffer", ["ElasticBuffer"], indirect=True)
+@pytest.mark.parametrize("make_buffer", ["EPBuffer"], indirect=True)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_ep_barrier_stream(make_buffer, monkeypatch, enabled):
+    ep = make_buffer.backend
+    compute = object()
+    state = SimpleNamespace(stream=compute)
+    submissions = []
+    monkeypatch.setattr(ep, "_use_comm_stream", lambda stream: patch.object(state, "stream", stream))
+    monkeypatch.setattr(ep, "_current_npu_stream", lambda: state.stream)
+    native = Mock()
+    native.num_device_aiv.return_value = 64
+    native.elastic_barrier.side_effect = lambda _: submissions.append(state.stream)
+    buf = make_buffer(enable_fast_recovery=enabled, native=native)
+    expected = buf.get_comm_stream() if enabled else compute
+    buf.barrier()
+    if enabled:
+        with pytest.raises(ValueError, match="wait_comm_stream=True"):
+            buf.barrier(wait_comm_stream=False)
+    else:
+        buf.barrier(wait_comm_stream=False)
+    buf.destroy()
+    assert submissions == [expected] * (3 if enabled else 4)
+
+
+@pytest.mark.parametrize("make_buffer", ["ElasticBuffer", "EPBuffer"], indirect=True)
 @pytest.mark.parametrize("error", ["record", "wait"])
 def test_barrier_event_failure(make_buffer, monkeypatch, error):
-    from deep_ep.backends.direct import elastic
-
     buf = make_buffer(enable_fast_recovery=True)
     failed, event = RuntimeError("barrier event failed"), Mock()
     event.current_stream_wait.side_effect = failed
-    monkeypatch.setattr(elastic, "EventHandle", Mock(side_effect=[Mock(), failed if error == "record" else event]))
+    events = Mock(side_effect=[Mock(), failed if error == "record" else event])
+    monkeypatch.setattr(make_buffer.backend, "EventHandle", events)
     with pytest.raises(RuntimeError, match="barrier event failed"):
         buf.barrier()
     buf.abort_host_wait()
@@ -456,7 +480,7 @@ def test_barrier_event_failure(make_buffer, monkeypatch, error):
     buf.abort_local()
 
 
-@pytest.mark.parametrize("make_buffer", ["ElasticBuffer"], indirect=True)
+@pytest.mark.parametrize("make_buffer", ["ElasticBuffer", "EPBuffer"], indirect=True)
 @pytest.mark.parametrize("gap", [False, True])
 @pytest.mark.parametrize("local,peer", [(0, 0), (0, 16), (16, 0), (16, 16), (16, 32), (0, -1)])
 def test_first_dispatch_capacity(make_buffer, monkeypatch, gap, local, peer):
@@ -481,7 +505,7 @@ def test_first_dispatch_capacity(make_buffer, monkeypatch, gap, local, peer):
 @pytest.mark.parametrize("completed, change", [(3, None), (2, None), (3, (3, 2, 77)), (3, (3, 3, 78)), (3, (4, 4, 77))])
 def test_resume_in_place(make_buffer, monkeypatch, completed, change):
     """A local or peer gap, or divergent history, requires rebuilding the runtime."""
-    from deep_ep.backends.direct import buffer, elastic
+    from deep_ep.backends.direct import buffer
 
     buf = make_buffer(enable_fast_recovery=True, trace=True)
     exchanges = Mock(wraps=buffer._bootstrap_all_gather)
@@ -494,7 +518,7 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
     if v1:
         slot, handle = buf._slot, buffer._V1Handle((), buf)
     else:
-        handle = object.__new__(elastic.EPHandle)
+        handle = object.__new__(make_buffer.backend.EPHandle)
         handle._buffer_token = token
     votes = _collect_votes(monkeypatch, buf, change=change)
     buf.abort_host_wait()
@@ -508,7 +532,7 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
             buffer._validate_v1_owner(buf, handle)
     else:
         assert buf.runtime is buf._native
-        with pytest.raises(ValueError, match="different ElasticBuffer"):
+        with pytest.raises(ValueError, match=f"different {type(buf).__name__}"):
             buf._validate_handle(handle)
     if completed == 3 and change is None:
         assert votes == [8] and buf._native is old
@@ -573,7 +597,7 @@ _FAILURES = (
     "make_buffer, failure",
     [
         (api, failure)
-        for api in ("Buffer", "ElasticBuffer")
+        for api in ("Buffer", "ElasticBuffer", "EPBuffer")
         for failure in (_FAILURES if api == "Buffer" else (*_FAILURES, "submit", "lost_submit", "wait"))
     ],
     indirect=["make_buffer"],

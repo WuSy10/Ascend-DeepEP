@@ -16,6 +16,12 @@ deep_ep.ElasticBuffer
     → csrc/ops/{notify,dispatch,combine,low_latency}.cpp
     → csrc/kernels/ 中的对应 kernel
 
+deep_ep.EPBuffer
+    → deep_ep/buffers/ep.py
+    → deep_ep/_machine.py（构造时选择后端）
+        ├── Mesh+Clos → deep_ep/backends/mesh_clos/ep.py → deep_ep._C
+        └── Global Clos / Mesh+PCIe → deep_ep/backends/direct/api.py → deep_ep/backends/direct/ep.py → deep_ep._clos_C
+
 Python Runtime → C++ Session → SHMEM / CANN
 ```
 
@@ -26,6 +32,8 @@ Python Runtime → C++ Session → SHMEM / CANN
 | 路径 | 职责 |
 | --- | --- |
 | `deep_ep/__init__.py` | 公开对象导出 |
+| `deep_ep/buffers/ep.py` | V2.6 的 `EPBuffer` 公共入口、工作区容量估算和域大小查询 |
+| `deep_ep/backends/mesh_clos/ep.py`、`deep_ep/backends/direct/ep.py` | 各后端的 V2.6 `EPBuffer` 和 `EPHandle` 实现 |
 | `deep_ep/buffers/elastic.py`、`_elastic_layout.py` | V2 参数校验、HT/LL 选择、容量计算、返回组织 |
 | `deep_ep/buffers/legacy.py`、`deep_ep/_config.py` | V1 资源入口及兼容签名 |
 | `deep_ep/_native.py` | 原生扩展延迟加载与 SDK 身份校验 |

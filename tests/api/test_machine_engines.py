@@ -14,8 +14,8 @@ def public_runtime(monkeypatch, api):
     import deep_ep
     from deep_ep.backends import mesh_pcie as _card_adapter
     from deep_ep import buffer as legacy
-    from deep_ep.buffers import elastic
-    from deep_ep.backends.direct import buffer as source_v1, elastic as source_v2
+    from deep_ep.buffers import elastic, ep
+    from deep_ep.backends.direct import buffer as source_v1, elastic as source_v2, ep as source_v2_6
     from deep_ep.utils import kernel_trace
 
     calls = []
@@ -38,6 +38,7 @@ def public_runtime(monkeypatch, api):
     monkeypatch.setattr(_machine, "gather_records", gather)
     monkeypatch.setattr(_card_adapter, "gather_records", lambda _, errors: [errors, errors])
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
+    monkeypatch.setattr(ep, "require_native", lambda _: None)
     monkeypatch.setattr(legacy, "require_native", lambda _: None)
 
     class Native:
@@ -88,17 +89,18 @@ def public_runtime(monkeypatch, api):
     monkeypatch.setattr(kernel_trace, "attach_trace_session", attach_trace_session)
     monkeypatch.setattr(source_v1, "_is_capturing", lambda: False)
     monkeypatch.setattr(dist, "all_gather_object", gather_bootstrap)
-    for module in (source_v1, source_v2):
+    for module in (source_v1, source_v2, source_v2_6):
         monkeypatch.setattr(module, "get_native_class", lambda _: Native)
         monkeypatch.setattr(module, "load_native_module", lambda: trace_native)
         monkeypatch.setattr(module, "_prepare_shmem_bootstrap", bootstrap)
         monkeypatch.setattr(module, "get_global_comm_stream", lambda: SimpleNamespace(synchronize=lambda: None))
-    monkeypatch.setattr(source_v2, "_validate_group_consensus", lambda *args: None)
-    monkeypatch.setattr(source_v2.ElasticBuffer, "barrier", lambda *args, **kw: calls.append(("barrier",)))
+    for module, cls in ((source_v2, source_v2.ElasticBuffer), (source_v2_6, source_v2_6.EPBuffer)):
+        monkeypatch.setattr(module, "_validate_group_consensus", lambda *args: None)
+        monkeypatch.setattr(cls, "barrier", lambda *args, **kw: calls.append(("barrier",)))
     return deep_ep, group, calls
 
 
-@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer", "EPBuffer"])
 @pytest.mark.parametrize("machine,engine", [("global_clos", "udma"), ("mesh_pcie", "mte")])
 @pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize("environment", ["mte", "udma", "invalid"])
@@ -132,7 +134,7 @@ def test_machine_fixes_engine_before_bootstrap(
         assert calls == (
             [("host",), ("selection",), ("bootstrap", engine), ("native", engine)]
             + ([("mapping",)] if machine == "mesh_pcie" else [])
-            + ([("barrier",)] if api == "ElasticBuffer" else [])
+            + ([("barrier",)] if api in ("ElasticBuffer", "EPBuffer") else [])
             + ([("trace",)] if machine == "global_clos" else [])
         )
     finally:
@@ -140,7 +142,7 @@ def test_machine_fixes_engine_before_bootstrap(
         instance._destroyed = True
 
 
-@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer", "EPBuffer"])
 @pytest.mark.parametrize(
     "host_sizes,cores,operation,group_field,schedule",
     [((1, 2, 1), 8, "dispatch", 4, [1, 1, 2, 32]), ((8, 8, 8, 8), 32, "weighted", 16, [4, 1, 1, 32])],
@@ -162,7 +164,7 @@ def test_global_clos_auto_resources_ignore_rank_placement(
                 policy = buf.udma_auto_policy
                 assert buf.udma_ranks_per_group == buf._native.rank_group == group_field
                 assert buf._native.qp_plans == policy.reservation_spec()
-                if api == "ElasticBuffer":
+                if api in ("ElasticBuffer", "EPBuffer"):
                     plan = policy.for_launch(cores, 5632, operation, bf16=True)
                     assert plan.native_plan()[2:7] == [group_field, *schedule]
             finally:
@@ -170,7 +172,7 @@ def test_global_clos_auto_resources_ignore_rank_placement(
             rank += 1
 
 
-@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer", "EPBuffer"])
 @pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize("value", [None, "auto", "mte", "udma", "roce", "invalid"])
 def test_legacy_transport_does_not_reach_pod_constructor(public_runtime, monkeypatch, api, automatic, value):

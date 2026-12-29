@@ -1,6 +1,6 @@
 # 快速恢复
 
-> **注意** 当前仅支持 Global Clos 后端的 V1 `deep_ep.Buffer` 和 V2 `deep_ep.ElasticBuffer`。
+> **注意** 当前仅支持 Global Clos 后端的 V1 `deep_ep.Buffer`、V2 `deep_ep.ElasticBuffer` 和 V2.6 `deep_ep.EPBuffer`。
 
 收到停止请求后，先取消等待并隔离旧访问，再根据 EP 成员是否变化选择恢复方式。
 
@@ -17,6 +17,9 @@
 
 自动恢复仅支持单提交线程、单通信流的 UDMA peer/rank eager 模式。不支持图捕获与重放、
 token 调度、分段发送、流水 combine、计算流 barrier 或直接调用 native 接口。
+
+V2.6 可将下例中的 `deep_ep.ElasticBuffer` 换为 `deep_ep.EPBuffer`。开启快速恢复后，
+`EPBuffer.barrier()` 在通信流上执行，必须保留 `wait_comm_stream=True`。关闭时仍在当前流上执行。
 
 运行以下 V2 示例前，请在各进程中设置当前 NPU 并创建 `ep_group`。按模型调整容量、hidden 和 TopK。
 
